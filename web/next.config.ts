@@ -28,7 +28,7 @@ const nextConfig: NextConfig = {
         NEXT_PUBLIC_APP_RELEASES: appReleases,
     },
     output: 'export',
-    trailingSlash: true,
+    trailingSlash: false,
     images: {
         unoptimized: true,
     },

@@ -1425,6 +1425,15 @@ def _create_provider(mail_config: dict, provider: str = "", provider_ref: str = 
 
 def create_mailbox(mail_config: dict, username: str | None = None) -> dict:
     enabled = _enabled_entries(mail_config)
+
+    # 过滤被禁用的提供商
+    disabled_providers = _get_disabled_providers()
+    if disabled_providers:
+        enabled = [e for e in enabled if e.get("type", "") not in disabled_providers]
+    if not enabled:
+        raise RuntimeError(f"所有邮箱提供商已被禁用 (disabled={disabled_providers})")
+
+    disabled_domains = _get_disabled_domains()
     tried: set[str] = set()
     last_error = ""
     for _ in range(len(enabled)):
@@ -1433,8 +1442,17 @@ def create_mailbox(mail_config: dict, username: str | None = None) -> dict:
         try:
             if provider_key in tried:
                 continue
+            # 检查提供商是否已被禁用
+            if provider.name in disabled_providers:
+                tried.add(provider_key)
+                continue
             tried.add(provider_key)
             mailbox = provider.create_mailbox(username)
+            # 创建后检查域名是否被禁用
+            domain = str(mailbox.get("address") or "").partition("@")[2].strip().lower()
+            if domain and domain in disabled_domains:
+                last_error = f"邮箱域名 {domain} 已被禁用，自动切换"
+                continue
             return mailbox
         except RuntimeError as error:
             last_error = str(error)
@@ -1443,6 +1461,24 @@ def create_mailbox(mail_config: dict, username: str | None = None) -> dict:
         finally:
             provider.close()
     raise RuntimeError(last_error or "所有启用的邮箱提供商均无法创建邮箱")
+
+
+def _get_disabled_providers() -> set[str]:
+    """从 RegisterService 获取当前被禁用的邮箱提供商类型。"""
+    try:
+        from services.register_service import register_service
+        return set(str(p).strip().lower() for p in (register_service._config.get("disabled_providers") or []))
+    except Exception:
+        return set()
+
+
+def _get_disabled_domains() -> set[str]:
+    """从 RegisterService 获取当前被禁用的邮箱域名。"""
+    try:
+        from services.register_service import register_service
+        return set(str(d).strip().lower() for d in (register_service._config.get("disabled_domains") or []))
+    except Exception:
+        return set()
 
 
 def wait_for_code(mail_config: dict, mailbox: dict) -> str | None:

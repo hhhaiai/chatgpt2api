@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+from datetime import datetime
 from urllib.parse import quote
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
@@ -9,7 +11,7 @@ from pydantic import BaseModel, ConfigDict
 
 from api.support import require_admin, require_identity, resolve_image_base_url
 from services.backup_service import BackupError, backup_service
-from services.config import config
+from services.config import DATA_DIR, config
 from services.image_service import (
     compress_images,
     delete_images,
@@ -21,7 +23,7 @@ from services.image_service import (
     list_images,
     storage_stats,
 )
-from services.image_storage_service import ImageStorageError, image_storage_service
+from services.image_storage_service import IMAGE_INDEX_FILE, ImageStorageError, image_storage_service
 from services.image_tags_service import delete_tag, get_all_tags, set_tags
 from services.log_service import log_service
 from services.proxy_service import proxy_settings, test_clearance, test_proxy
@@ -56,6 +58,146 @@ class LogDeleteRequest(BaseModel):
     ids: list[str] = []
 class BackupDeleteRequest(BaseModel):
     key: str = ""
+
+
+TASK_FILE = DATA_DIR / "image_tasks.json"
+
+
+def _load_image_index() -> dict[str, dict]:
+    try:
+        data = json.loads(IMAGE_INDEX_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    items = data.get("items") if isinstance(data, dict) else {}
+    return {str(k): v for k, v in items.items() if isinstance(v, dict)}
+
+
+def _rebuild_conversations_from_tasks(base_url: str) -> list[dict]:
+    """从 image_tasks.json 重建会话，按批次和时序分组"""
+    try:
+        raw = json.loads(TASK_FILE.read_text(encoding="utf-8"))
+        tasks: list[dict] = raw.get("tasks", []) if isinstance(raw, dict) else []
+    except Exception:
+        return []
+
+    if not tasks:
+        return []
+
+    image_index = _load_image_index()
+    tasks.sort(key=lambda t: str(t.get("created_at") or ""))
+
+    # Group tasks into batches (same batch prefix → same turn)
+    batch_map: dict[str, list[dict]] = {}
+    for t in tasks:
+        tid = str(t.get("id") or "")
+        parts = tid.rsplit("-", 1)
+        prefix = parts[0] if len(parts) == 2 and parts[1].isdigit() else tid
+        batch_map.setdefault(prefix, []).append(t)
+
+    # Build turns from batches
+    turns: list[dict] = []
+    for prefix, batch_tasks in sorted(batch_map.items(), key=lambda kv: str(kv[1][0].get("created_at") or "")):
+        first = batch_tasks[0]
+        prompt = ""
+        for bt in batch_tasks:
+            bt_data = bt.get("data")
+            if isinstance(bt_data, list) and bt_data:
+                prompt = str(bt_data[0].get("revised_prompt") or prompt)
+                if prompt:
+                    break
+
+        storage_images: list[dict] = []
+        seen_urls: set[str] = set()
+        for bt in sorted(batch_tasks, key=lambda x: str(x.get("id") or "")):
+            bt_data = bt.get("data")
+            if not isinstance(bt_data, list):
+                continue
+            for img in bt_data:
+                if not isinstance(img, dict):
+                    continue
+                url = str(img.get("url") or "")
+                if url in seen_urls:
+                    continue
+                seen_urls.add(url)
+                # Extract rel path from URL
+                rel = url.split("/images/", 1)[-1] if "/images/" in url else ""
+                idx_entry = image_index.get(rel, {})
+                storage_images.append({
+                    "id": f"{prefix}-{len(storage_images)}",
+                    "status": "success",
+                    "url": url,
+                    "revised_prompt": str(img.get("revised_prompt") or prompt)[:500] if not prompt else "",
+                })
+
+        if not storage_images:
+            continue
+
+        created = str(first.get("created_at") or "")
+        try:
+            iso = datetime.strptime(created, "%Y-%m-%d %H:%M:%S").isoformat() + "Z"
+        except ValueError:
+            iso = f"{created[:10]}T00:00:00.000Z"
+
+        model = str(first.get("model") or "gpt-image-2")
+        mode = str(first.get("mode") or "generate")
+        size = str(first.get("size") or "")
+        quality = str(first.get("quality") or "auto")
+
+        turns.append({
+            "id": prefix,
+            "prompt": prompt or "(提示词未保存)",
+            "model": model,
+            "mode": mode,
+            "referenceImages": [],
+            "count": len(storage_images),
+            "size": size,
+            "ratio": "1:1",
+            "tier": "1k",
+            "quality": quality,
+            "images": storage_images,
+            "createdAt": iso,
+            "status": "success",
+        })
+
+    if not turns:
+        return []
+
+    # Group turns into conversations by time gap ≤ 30 minutes
+    conversations: list[dict] = []
+    current_conv_turns: list[dict] = [turns[0]]
+    for i in range(1, len(turns)):
+        prev_iso = turns[i - 1]["createdAt"]
+        curr_iso = turns[i]["createdAt"]
+        try:
+            prev_ts = datetime.fromisoformat(prev_iso.replace("Z", "+00:00")).timestamp()
+            curr_ts = datetime.fromisoformat(curr_iso.replace("Z", "+00:00")).timestamp()
+            gap = curr_ts - prev_ts
+        except (ValueError, TypeError):
+            gap = 9999
+
+        if gap > 1800:  # 30 minutes → new conversation
+            conversations.append({
+                "id": f"conv-{current_conv_turns[0]['id']}",
+                "title": current_conv_turns[0]["prompt"][:50],
+                "createdAt": current_conv_turns[0]["createdAt"],
+                "updatedAt": current_conv_turns[-1]["createdAt"],
+                "turns": current_conv_turns,
+            })
+            current_conv_turns = [turns[i]]
+        else:
+            current_conv_turns.append(turns[i])
+
+    if current_conv_turns:
+        conversations.append({
+            "id": f"conv-{current_conv_turns[0]['id']}",
+            "title": current_conv_turns[0]["prompt"][:50],
+            "createdAt": current_conv_turns[0]["createdAt"],
+            "updatedAt": current_conv_turns[-1]["createdAt"],
+            "turns": current_conv_turns,
+        })
+
+    conversations.sort(key=lambda c: c["updatedAt"], reverse=True)
+    return conversations
 
 
 def create_router(app_version: str) -> APIRouter:
@@ -98,6 +240,11 @@ def create_router(app_version: str) -> APIRouter:
     async def get_images(request: Request, start_date: str = "", end_date: str = "", authorization: str | None = Header(default=None)):
         require_admin(authorization)
         return list_images(resolve_image_base_url(request), start_date=start_date.strip(), end_date=end_date.strip())
+
+    @router.get("/api/image-conversations/rebuild")
+    async def rebuild_image_conversations(request: Request, authorization: str | None = Header(default=None)):
+        require_admin(authorization)
+        return {"conversations": _rebuild_conversations_from_tasks(resolve_image_base_url(request))}
 
     @router.get("/images/{image_path:path}", include_in_schema=False)
     async def get_image(image_path: str):

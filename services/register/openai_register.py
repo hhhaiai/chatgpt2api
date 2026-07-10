@@ -26,6 +26,7 @@ config = {
         "request_timeout": 30,
         "wait_timeout": 30,
         "wait_interval": 2,
+        "api_use_register_proxy": True,
         "providers": [],
     },
     "proxy": "",
@@ -33,6 +34,7 @@ config = {
     "threads": 3,
 }
 register_config_file = base_dir.parents[1] / "data" / "register.json"
+domain_stats_file = base_dir.parents[1] / "data" / "register_domain_stats.json"
 try:
     saved_config = json.loads(register_config_file.read_text(encoding="utf-8"))
     config.update({key: saved_config[key] for key in ("mail", "proxy", "total", "threads") if key in saved_config})
@@ -55,6 +57,7 @@ sec_ch_ua_full_version_list = '"Chromium";v="145.0.0.0", "Not:A-Brand";v="99.0.0
 default_timeout = 30
 print_lock = threading.Lock()
 stats_lock = threading.Lock()
+domain_stats_lock = threading.Lock()
 stats = {"done": 0, "success": 0, "fail": 0, "start_time": 0.0}
 register_log_sink = None
 
@@ -123,6 +126,85 @@ def log(text: str, color: str = "") -> None:
 
 def step(index: int, text: str, color: str = "") -> None:
     log(f"[任务{index}] {text}", color)
+
+
+def _load_domain_stats() -> dict[str, Any]:
+    try:
+        data = json.loads(domain_stats_file.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_domain_stats(data: dict[str, Any]) -> None:
+    try:
+        domain_stats_file.parent.mkdir(parents=True, exist_ok=True)
+        domain_stats_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _email_domain(email: str) -> str:
+    return str(email or "").rsplit("@", 1)[-1].strip().lower() if "@" in str(email or "") else ""
+
+
+def _mailbox_provider_key(mailbox: dict) -> str:
+    return str(mailbox.get("provider_ref") or mailbox.get("provider") or mailbox.get("label") or "unknown").strip()
+
+
+def _registration_failure_code(error: Exception | str | None) -> str:
+    text = str(error or "")
+    for code in ("unsupported_email", "account_creation_failed", "registration_disallowed", "invalid_auth_step"):
+        if code in text:
+            return code
+    return "unknown"
+
+
+def _is_domain_retriable_error(error: Exception | str | None) -> bool:
+    return _registration_failure_code(error) in {"unsupported_email", "account_creation_failed", "registration_disallowed"}
+
+
+def _record_mailbox_registration_result(mailbox: dict, *, success: bool, error: Exception | str | None = None) -> None:
+    email = str(mailbox.get("address") or "").strip()
+    domain = _email_domain(email)
+    provider = _mailbox_provider_key(mailbox)
+    code = "" if success else _registration_failure_code(error)
+    now = datetime.now(timezone.utc).isoformat()
+    with domain_stats_lock:
+        data = _load_domain_stats()
+        domains = data.setdefault("domains", {})
+        providers = data.setdefault("providers", {})
+        for bucket, key in ((domains, domain), (providers, provider)):
+            if not key:
+                continue
+            item = bucket.setdefault(key, {"success": 0, "fail": 0, "codes": {}, "disabled": False, "last_seen": ""})
+            item["success" if success else "fail"] = int(item.get("success" if success else "fail") or 0) + 1
+            if code:
+                codes = item.setdefault("codes", {})
+                codes[code] = int(codes.get(code) or 0) + 1
+            item["last_seen"] = now
+            total = int(item.get("success") or 0) + int(item.get("fail") or 0)
+            if key == domain and not success and code in {"unsupported_email", "registration_disallowed"}:
+                item["disabled"] = True
+            elif key == domain and total >= 3 and int(item.get("success") or 0) == 0:
+                item["disabled"] = True
+        _save_domain_stats(data)
+
+
+def _domain_disabled(domain: str) -> bool:
+    if not domain:
+        return False
+    with domain_stats_lock:
+        item = (_load_domain_stats().get("domains") or {}).get(domain)
+    return bool(isinstance(item, dict) and item.get("disabled"))
+
+
+def _domain_retry_attempts() -> int:
+    mail = config["mail"] if isinstance(config.get("mail"), dict) else {}
+    try:
+        return max(1, min(20, int(mail.get("domain_retry_attempts") or 8)))
+    except Exception:
+        return 8
 
 
 def _make_trace_headers() -> dict[str, str]:
@@ -210,8 +292,24 @@ def _is_cloudflare_challenge(resp) -> bool:
     )
 
 
-def _mail_config() -> dict:
-    return {**config["mail"], "proxy": config["proxy"]}
+def _truthy(value: object, fallback: bool = True) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return fallback
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    return fallback
+
+
+def _mail_config(register_proxy: str = "") -> dict:
+    mail = config["mail"] if isinstance(config.get("mail"), dict) else {}
+    use_register_proxy = _truthy(mail.get("api_use_register_proxy"), True)
+    proxy = str(register_proxy or "").strip() if use_register_proxy else ""
+    return {**mail, "api_use_register_proxy": use_register_proxy, "proxy": proxy}
 
 
 def _authorize_landed_page(resp) -> str:
@@ -235,21 +333,50 @@ def _authorize_landed_page(resp) -> str:
     return ""
 
 
-def create_mailbox(username: str | None = None) -> dict:
-    return mail_provider.create_mailbox(_mail_config(), username)
+def create_mailbox(username: str | None = None, register_proxy: str = "") -> dict:
+    return mail_provider.create_mailbox(_mail_config(register_proxy), username)
 
 
-def wait_for_code(mailbox: dict) -> str | None:
-    return mail_provider.wait_for_code(_mail_config(), mailbox)
+def wait_for_code(mailbox: dict, register_proxy: str = "") -> str | None:
+    return mail_provider.wait_for_code(_mail_config(register_proxy), mailbox)
 
 
-from utils.sentinel import SentinelTokenGenerator, build_sentinel_token as _build_sentinel_token_tuple  # noqa: F401
+from utils.sentinel import SentinelTokenGenerator, build_sentinel_token as _build_sentinel_token_tuple, build_sentinel_with_official_sdk, build_so_token  # noqa: F401
 
 
 def build_sentinel_token(session: requests.Session, device_id: str, flow: str) -> str:
-    """请求 sentinel token，返回 sentinel header 字符串（兼容旧接口）。"""
-    sentinel_val, _oai_sc_val = _build_sentinel_token_tuple(session, device_id, flow, user_agent=user_agent, sec_ch_ua=sec_ch_ua)
+    """请求 sentinel token，返回 sentinel header 字符串（兼容旧接口）。同时设 oai-sc cookie。"""
+    sentinel_val, oai_sc_val, _so_data, _pow_data = _build_sentinel_token_tuple(session, device_id, flow, user_agent=user_agent, sec_ch_ua=sec_ch_ua)
+    if oai_sc_val:
+        from utils.sentinel import _apply_sentinel_cookie
+        _apply_sentinel_cookie(session, oai_sc_val)
     return sentinel_val
+
+
+def build_sentinel_with_so(session: requests.Session, device_id: str, flow: str, proxy: str = "") -> tuple[str, str]:
+    """请求 sentinel token + SO token，返回 (sentinel_header_value, so_token)。"""
+    if flow == "oauth_create_account":
+        sentinel_val, _oai_sc_val, so_token, meta = build_sentinel_with_official_sdk(
+            session,
+            device_id,
+            flow,
+            user_agent=user_agent,
+            proxy=proxy,
+            observer_wait_ms=5000,
+        )
+        log(
+            "[sentinel-sdk] "
+            f"flow={flow} sdk={meta.get('sdk_version')} "
+            f"sentinel_len={meta.get('sentinel_len')} "
+            f"so_generated={meta.get('so_generated')} so_len={meta.get('so_len')}"
+        )
+        return sentinel_val, so_token
+    sentinel_val, oai_sc_val, so_data, pow_data = _build_sentinel_token_tuple(session, device_id, flow, user_agent=user_agent, sec_ch_ua=sec_ch_ua)
+    if oai_sc_val:
+        from utils.sentinel import _apply_sentinel_cookie
+        _apply_sentinel_cookie(session, oai_sc_val)
+    so_token = build_so_token(so_data, device_id, pow_data, user_agent=user_agent)
+    return sentinel_val, so_token
 
 
 def create_session(proxy: str = "") -> Any:
@@ -383,12 +510,28 @@ class PlatformRegistrar:
         self.session = create_session(self.proxy)
         self.clearance_user_agent = ""
         self.clearance_failure_reason = ""
+        self._auth_state = ""  # saved from authorize for authorize/continue CSRF
+        self._authorize_final_url = ""
         self.device_id = str(uuid.uuid4())
         self.code_verifier = ""
         self.platform_auth_code = ""
+        self._last_email = ""
+        self._last_provider = ""
 
     def close(self) -> None:
         self.session.close()
+
+    def _reset_registration_session(self) -> None:
+        try:
+            self.session.close()
+        except Exception:
+            pass
+        self.session = create_session(self.proxy)
+        self._auth_state = ""
+        self._authorize_final_url = ""
+        self.device_id = str(uuid.uuid4())
+        self.code_verifier = ""
+        self.platform_auth_code = ""
 
     def _navigate_headers(self, referer: str = "") -> dict[str, str]:
         headers = dict(navigate_headers)
@@ -433,6 +576,7 @@ class PlatformRegistrar:
         self.session.cookies.set("oai-did", self.device_id, domain=".auth.openai.com")
         self.session.cookies.set("oai-did", self.device_id, domain="auth.openai.com")
         self.code_verifier, code_challenge = _generate_pkce()
+        self._auth_state = secrets.token_urlsafe(32)  # saved for authorize/continue CSRF
         params = {
             "issuer": auth_base,
             "client_id": platform_oauth_client_id,
@@ -448,7 +592,7 @@ class PlatformRegistrar:
             "scope": "openid profile email offline_access",
             "response_type": "code",
             "response_mode": "query",
-            "state": secrets.token_urlsafe(32),
+            "state": self._auth_state,
             "nonce": secrets.token_urlsafe(32),
             "code_challenge": code_challenge,
             "code_challenge_method": "S256",
@@ -472,16 +616,54 @@ class PlatformRegistrar:
             debug = _response_debug_detail(resp)
             status = getattr(resp, "status_code", "unknown")
             raise RuntimeError(error or f"platform_authorize_http_{status}{detail}, {debug}")
+        self._authorize_final_url = str(getattr(resp, "url", "") or "")
         landed = _authorize_landed_page(resp)
         # 仅打日志，不据此中断：authorize 落地页无法可靠区分注册/登录，
         # 真正的判定交给 user/register（失败会 dump 完整响应）。
         step(index, f"platform authorize 完成[{landed or '?'}] url={str(getattr(resp, 'url', '') or '')[:160]}")
 
+    def _authorize_continue(self, email: str, index: int) -> None:
+        """补齐 authorize/continue 步骤。
+
+        浏览器真实流程：GET authorize → 用户输入邮箱 → POST authorize/continue
+        → 进入密码阶段 → POST user/register。
+
+        当前 Auth0 接口要求 username 是对象；state 已由 authorize session 维护，
+        放在 body 里会返回 unknown_parameter。
+        """
+        if "/create-account/password" in self._authorize_final_url:
+            step(index, "authorize 已在 create-account/password，跳过 authorize/continue")
+            return
+        step(index, "开始 authorize/continue")
+        url = f"{auth_base}/api/accounts/authorize/continue"
+        headers = self._json_headers(f"{auth_base}/create-account/password")
+        sentinel_val = build_sentinel_token(self.session, self.device_id, "authorize_continue")
+        headers["openai-sentinel-token"] = sentinel_val
+        headers = _headers_with_clearance(headers, url, self.proxy, self.clearance_user_agent)
+        body = {"username": {"kind": "email", "value": email}}
+        resp, error = request_with_local_retry(self.session, "post", url, json=body, headers=headers, verify=False)
+        if resp is None:
+            step(index, f"authorize/continue 请求失败: {error[:80]} (non-fatal, continuing)", "yellow")
+            return
+        status = resp.status_code
+        if status not in (200, 302, 303):
+            body_dump = ""
+            try:
+                body_dump = (resp.text or "")[:300] if resp is not None else ""
+            except Exception:
+                pass
+            step(index, f"authorize/continue HTTP {status} body={body_dump} (non-fatal, continuing)", "yellow")
+            return
+        step(index, f"authorize/continue 完成 url={str(getattr(resp, 'url', '') or '')[:100]}")
+
     def _register_user(self, email: str, password: str, index: int) -> None:
         step(index, "开始提交注册密码")
         url = f"{auth_base}/api/accounts/user/register"
         headers = self._json_headers(f"{auth_base}/create-account/password")
-        headers["openai-sentinel-token"] = build_sentinel_token(self.session, self.device_id, "username_password_create")
+        sentinel_val, so_token = build_sentinel_with_so(self.session, self.device_id, "username_password_create")
+        headers["openai-sentinel-token"] = sentinel_val
+        if so_token:
+            headers["openai-sentinel-so-token"] = so_token
         headers = _headers_with_clearance(headers, url, self.proxy, self.clearance_user_agent)
         resp, error = request_with_local_retry(self.session, "post", url, json={"username": email, "password": password}, headers=headers, verify=False)
         if _is_cloudflare_challenge(resp):
@@ -489,7 +671,10 @@ class PlatformRegistrar:
             if bundle is None:
                 raise RuntimeError(_cloudflare_block_message(resp, reason=self.clearance_failure_reason))
             headers = self._json_headers(f"{auth_base}/create-account/password")
-            headers["openai-sentinel-token"] = build_sentinel_token(self.session, self.device_id, "username_password_create")
+            sentinel_val2, so_token2 = build_sentinel_with_so(self.session, self.device_id, "username_password_create")
+            headers["openai-sentinel-token"] = sentinel_val2
+            if so_token2:
+                headers["openai-sentinel-so-token"] = so_token2
             headers = _headers_with_clearance(headers, url, self.proxy, self.clearance_user_agent)
             resp, error = request_with_local_retry(self.session, "post", url, json={"username": email, "password": password}, headers=headers, verify=False)
             if _is_cloudflare_challenge(resp):
@@ -531,11 +716,62 @@ class PlatformRegistrar:
             raise RuntimeError(error or f"validate_otp_http_{getattr(resp, 'status_code', 'unknown')}_body={body}")
         step(index, "验证码校验完成")
 
+    def _navigate_create_account_page(self, index: int) -> None:
+        """OTP 通过后模拟浏览器切到 create-account 页面，刷新 Auth0 session state。"""
+        step(index, "切换到 create-account 页面")
+        url = f"{auth_base}/create-account"
+        headers = _headers_with_clearance(
+            self._navigate_headers(f"{auth_base}/email-verification"),
+            url,
+            self.proxy,
+            self.clearance_user_agent,
+        )
+        resp, error = request_with_local_retry(
+            self.session,
+            "get",
+            url,
+            headers=headers,
+            allow_redirects=True,
+            verify=False,
+        )
+        if _is_cloudflare_challenge(resp):
+            bundle = self._refresh_cloudflare_clearance(auth_base, index)
+            if bundle is None:
+                raise RuntimeError(_cloudflare_block_message(resp, reason=self.clearance_failure_reason))
+            headers = _headers_with_clearance(
+                self._navigate_headers(f"{auth_base}/email-verification"),
+                url,
+                self.proxy,
+                self.clearance_user_agent,
+            )
+            resp, error = request_with_local_retry(
+                self.session,
+                "get",
+                url,
+                headers=headers,
+                allow_redirects=True,
+                verify=False,
+            )
+            if _is_cloudflare_challenge(resp):
+                raise RuntimeError(_cloudflare_block_message(resp, "Cloudflare clearance 重试仍被拦截"))
+        if resp is None:
+            step(index, f"create-account 页面切换失败: {error[:120]}", "yellow")
+            return
+        status = getattr(resp, "status_code", "unknown")
+        final_url = str(getattr(resp, "url", "") or "")[:160]
+        if status not in (200, 302, 303):
+            step(index, f"create-account 页面切换 HTTP {status} url={final_url} (non-fatal, continuing)", "yellow")
+            return
+        step(index, f"create-account 页面切换完成 url={final_url}")
+
     def _create_account(self, name: str, birthdate: str, index: int) -> None:
         step(index, "开始创建账号资料")
         url = f"{auth_base}/api/accounts/create_account"
         headers = self._json_headers(f"{auth_base}/about-you")
-        headers["openai-sentinel-token"] = build_sentinel_token(self.session, self.device_id, "oauth_create_account")
+        sentinel_val, so_token = build_sentinel_with_so(self.session, self.device_id, "oauth_create_account", self.proxy)
+        headers["openai-sentinel-token"] = sentinel_val
+        if so_token:
+            headers["openai-sentinel-so-token"] = so_token
         headers = _headers_with_clearance(headers, url, self.proxy, self.clearance_user_agent)
         resp, error = request_with_local_retry(self.session, "post", url, json={"name": name, "birthdate": birthdate}, headers=headers, verify=False)
         if _is_cloudflare_challenge(resp):
@@ -543,7 +779,10 @@ class PlatformRegistrar:
             if bundle is None:
                 raise RuntimeError(_cloudflare_block_message(resp, reason=self.clearance_failure_reason))
             headers = self._json_headers(f"{auth_base}/about-you")
-            headers["openai-sentinel-token"] = build_sentinel_token(self.session, self.device_id, "oauth_create_account")
+            sentinel_val2, so_token2 = build_sentinel_with_so(self.session, self.device_id, "oauth_create_account", self.proxy)
+            headers["openai-sentinel-token"] = sentinel_val2
+            if so_token2:
+                headers["openai-sentinel-so-token"] = so_token2
             headers = _headers_with_clearance(headers, url, self.proxy, self.clearance_user_agent)
             resp, error = request_with_local_retry(self.session, "post", url, json={"name": name, "birthdate": birthdate}, headers=headers, verify=False)
             if _is_cloudflare_challenge(resp):
@@ -568,41 +807,86 @@ class PlatformRegistrar:
         return tokens
 
     def register(self, index: int) -> dict:
-        step(index, "开始创建邮箱")
-        mailbox = create_mailbox()
-        email = str(mailbox.get("address") or "").strip()
-        if not email:
-            mail_provider.release_mailbox(mailbox)
-            raise RuntimeError("邮箱服务未返回 address")
-        label = str(mailbox.get("label") or "")
-        step(index, f"邮箱创建完成[{label}]: {email}")
-        try:
-            password = _random_password()
-            first_name, last_name = _random_name()
-            self._platform_authorize(email, index)
-            self._register_user(email, password, index)
-            self._send_otp(index)
-            step(index, "开始等待注册验证码")
-            code = wait_for_code(mailbox)
-            if not code:
-                raise RuntimeError("等待注册验证码超时")
-            step(index, f"收到注册验证码: {code}")
-            self._validate_otp(code, index)
-            self._create_account(f"{first_name} {last_name}", _random_birthdate(), index)
-            tokens = self._exchange_registered_tokens(index)
-        except Exception as error:
-            mail_provider.mark_mailbox_result(mailbox, success=False, error=error)
-            raise
-        mail_provider.mark_mailbox_result(mailbox, success=True)
-        return {
-            "email": email,
-            "password": password,
-            "access_token": str(tokens.get("access_token") or "").strip(),
-            "refresh_token": str(tokens.get("refresh_token") or "").strip(),
-            "id_token": str(tokens.get("id_token") or "").strip(),
-            "source_type": "web",
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }
+        last_error: Exception | None = None
+        attempts = _domain_retry_attempts()
+        for attempt in range(1, attempts + 1):
+            if attempt > 1:
+                self._reset_registration_session()
+            step(index, f"开始创建邮箱 ({attempt}/{attempts})")
+            mailbox = create_mailbox(register_proxy=self.proxy)
+            email = str(mailbox.get("address") or "").strip()
+            self._last_email = email
+            self._last_provider = _mailbox_provider_key(mailbox)
+            if not email:
+                mail_provider.release_mailbox(mailbox)
+                raise RuntimeError("邮箱服务未返回 address")
+            domain = _email_domain(email)
+            label = str(mailbox.get("label") or "")
+            step(index, f"邮箱创建完成[{label}]: {email}")
+            if _domain_disabled(domain):
+                step(index, f"邮箱域名已停用，换邮箱重试: {domain}", "yellow")
+                mail_provider.release_mailbox(mailbox)
+                continue
+            try:
+                password = _random_password()
+                first_name, last_name = _random_name()
+                self._platform_authorize(email, index)
+                self._authorize_continue(email, index)  # 仅在 authorize 未直接落到密码页时补齐
+                self._register_user(email, password, index)
+                self._send_otp(index)
+                step(index, "开始等待注册验证码")
+                code = wait_for_code(mailbox, register_proxy=self.proxy)
+                if not code:
+                    raise RuntimeError("等待注册验证码超时")
+                step(index, f"收到注册验证码: {code}")
+                self._validate_otp(code, index)
+                self._navigate_create_account_page(index)
+                self._create_account(f"{first_name} {last_name}", _random_birthdate(), index)
+                tokens = self._exchange_registered_tokens(index)
+            except Exception as error:
+                last_error = error
+                _record_mailbox_registration_result(mailbox, success=False, error=error)
+                mail_provider.mark_mailbox_result(mailbox, success=False, error=error)
+                if _is_domain_retriable_error(error) and attempt < attempts:
+                    _disable_domain_in_service(domain)
+                    step(index, f"邮箱域名风控失败，换邮箱重试: {domain} code={_registration_failure_code(error)}", "yellow")
+                    continue
+                raise
+            _record_mailbox_registration_result(mailbox, success=True)
+            mail_provider.mark_mailbox_result(mailbox, success=True)
+            return {
+                "email": email,
+                "password": password,
+                "access_token": str(tokens.get("access_token") or "").strip(),
+                "refresh_token": str(tokens.get("refresh_token") or "").strip(),
+                "id_token": str(tokens.get("id_token") or "").strip(),
+                "provider": self._last_provider,
+                "source_type": "web",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+        raise RuntimeError(f"注册失败：{attempts} 次邮箱域名重试后仍失败: {last_error or 'no usable mailbox'}")
+
+
+def _record_to_service(email: str, success: bool, provider: str = "") -> None:
+    """将单次注册结果写入 RegisterService 的域名/提供商统计。延迟导入避免循环引用。"""
+    if not email:
+        return
+    try:
+        from services.register_service import register_service
+        register_service.record_result(email, success, provider)
+    except Exception:
+        pass
+
+
+def _disable_domain_in_service(domain: str) -> None:
+    """域名被 OpenAI 风控拒绝时立即同步到 RegisterService，避免继续取到同域名。"""
+    if not domain:
+        return
+    try:
+        from services.register_service import register_service
+        register_service.set_domain_disabled(domain, True)
+    except Exception:
+        pass
 
 
 def worker(index: int) -> dict:
@@ -622,6 +906,7 @@ def worker(index: int) -> dict:
             stats["success"] += 1
             avg = (time.time() - stats["start_time"]) / stats["success"]
         log(f'{result["email"]} 注册成功，本次耗时{cost:.1f}s，全局平均每个号注册耗时{avg:.1f}s', "green")
+        _record_to_service(str(result.get("email") or ""), True, str(result.get("provider") or ""))
         return {"ok": True, "index": index, "result": result}
     except Exception as e:
         cost = time.time() - start
@@ -629,6 +914,9 @@ def worker(index: int) -> dict:
             stats["done"] += 1
             stats["fail"] += 1
         log(f"任务{index} 注册失败，本次耗时{cost:.1f}s，原因: {e}", "red")
-        return {"ok": False, "index": index, "error": str(e)}
+        fail_email = str(getattr(registrar, "_last_email", "") or "")
+        fail_provider = str(getattr(registrar, "_last_provider", "") or "")
+        _record_to_service(fail_email, False, fail_provider)
+        return {"ok": False, "index": index, "error": str(e), "email": fail_email}
     finally:
         registrar.close()

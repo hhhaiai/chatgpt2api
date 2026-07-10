@@ -37,7 +37,30 @@ def _now() -> str:
 
 
 def _default_config() -> dict:
-    return {**openai_register.config, "mode": "total", "target_quota": 100, "target_available": 10, "check_interval": 5, "enabled": False, "stats": {"success": 0, "fail": 0, "done": 0, "running": 0, "threads": openai_register.config["threads"], "elapsed_seconds": 0, "avg_seconds": 0, "success_rate": 0, "current_quota": 0, "current_available": 0}}
+    return {
+        **openai_register.config,
+        "mode": "total",
+        "target_quota": 100,
+        "target_available": 10,
+        "check_interval": 5,
+        "enabled": False,
+        "stats": {
+            "success": 0, "fail": 0, "done": 0, "running": 0,
+            "threads": openai_register.config["threads"],
+            "elapsed_seconds": 0, "avg_seconds": 0, "success_rate": 0,
+            "current_quota": 0, "current_available": 0,
+        },
+        # 邮箱域名/提供商统计与自动禁用
+        "auto_disable": {
+            "enabled": True,
+            "min_attempts": 5,       # 最少尝试次数后才考虑自动禁用
+            "min_success_rate": 20.0,  # 成功率低于此百分比则自动禁用 (%)
+        },
+        "disabled_domains": [],       # 手动/自动禁用的域名列表
+        "disabled_providers": [],     # 手动/自动禁用的提供商类型列表
+        "domain_stats": {},           # {domain: {success, fail, last_updated}}
+        "provider_stats": {},         # {provider_type: {success, fail, last_updated}}
+    }
 
 
 def _normalize(raw: dict) -> dict:
@@ -53,6 +76,23 @@ def _normalize(raw: dict) -> dict:
     if isinstance(cfg.get("mail"), dict):
         cfg["mail"].pop("proxy", None)
     cfg["enabled"] = bool(cfg.get("enabled"))
+    # 规范化 auto_disable 配置
+    ad = cfg.get("auto_disable")
+    if not isinstance(ad, dict):
+        ad = {}
+    cfg["auto_disable"] = {
+        "enabled": bool(ad.get("enabled", True)),
+        "min_attempts": max(1, int(ad.get("min_attempts") or 5)),
+        "min_success_rate": max(0.0, min(100.0, float(ad.get("min_success_rate") or 20.0))),
+    }
+    if not isinstance(cfg.get("disabled_domains"), list):
+        cfg["disabled_domains"] = []
+    if not isinstance(cfg.get("disabled_providers"), list):
+        cfg["disabled_providers"] = []
+    if not isinstance(cfg.get("domain_stats"), dict):
+        cfg["domain_stats"] = {}
+    if not isinstance(cfg.get("provider_stats"), dict):
+        cfg["provider_stats"] = {}
     stats = {**_default_config()["stats"], **(raw.get("stats") if isinstance(raw.get("stats"), dict) else {}),
              "threads": cfg["threads"]}
     cfg["stats"] = stats
@@ -221,6 +261,137 @@ class RegisterService:
                 f"已重置 Outlook 邮箱池状态（范围={'仅失败/占用' if scope == 'failed' else '全部'}），清除 {cleared} 条记录",
                 "yellow",
             )
+        return self.get()
+
+    # ── 邮箱域名/提供商成功率统计 ──────────────────────────
+
+    def record_result(self, email: str, success: bool, provider: str = "") -> None:
+        """记录单次注册结果，按域名和提供商分组统计。
+
+        由 worker 在注册完成后调用。
+        自动检测低成功率域名/提供商并触发禁用。
+        """
+        domain = str(email or "").partition("@")[2].strip().lower()
+        provider = str(provider or "").strip().lower()
+        if not domain:
+            return
+        with self._lock:
+            # 更新域名统计
+            ds = self._config.setdefault("domain_stats", {})
+            entry = ds.get(domain) if isinstance(ds.get(domain), dict) else {}
+            entry["success"] = int(entry.get("success") or 0) + (1 if success else 0)
+            entry["fail"] = int(entry.get("fail") or 0) + (0 if success else 1)
+            entry["last_updated"] = _now()
+            ds[domain] = entry
+
+            # 更新提供商统计
+            if provider:
+                ps = self._config.setdefault("provider_stats", {})
+                pentry = ps.get(provider) if isinstance(ps.get(provider), dict) else {}
+                pentry["success"] = int(pentry.get("success") or 0) + (1 if success else 0)
+                pentry["fail"] = int(pentry.get("fail") or 0) + (0 if success else 1)
+                pentry["last_updated"] = _now()
+                ps[provider] = pentry
+
+            self._save()
+
+        # 自动检测低成功率
+        self._check_auto_disable(domain, provider)
+
+    def _check_auto_disable(self, domain: str, provider: str) -> None:
+        """检测域名/提供商是否应自动禁用。"""
+        ad = self._config.get("auto_disable")
+        if not isinstance(ad, dict) or not ad.get("enabled"):
+            return
+        min_attempts = int(ad.get("min_attempts") or 5)
+        min_rate = float(ad.get("min_success_rate") or 20.0)
+
+        with self._lock:
+            # 检查域名
+            ds = self._config.get("domain_stats", {})
+            if domain:
+                entry = ds.get(domain) if isinstance(ds.get(domain), dict) else {}
+                total = int(entry.get("success") or 0) + int(entry.get("fail") or 0)
+                rate = int(entry.get("success") or 0) * 100.0 / max(1, total)
+                if total >= min_attempts and rate < min_rate:
+                    disabled = self._config.setdefault("disabled_domains", [])
+                    if domain not in disabled:
+                        disabled.append(domain)
+                        self._save()
+                        self._append_log(
+                            f"自动禁用低成功率域名: {domain} (成功率={rate:.0f}%, 尝试={total}次)",
+                            "red",
+                        )
+
+            # 检查提供商
+            if provider:
+                ps = self._config.get("provider_stats", {})
+                pentry = ps.get(provider) if isinstance(ps.get(provider), dict) else {}
+                ptotal = int(pentry.get("success") or 0) + int(pentry.get("fail") or 0)
+                prate = int(pentry.get("success") or 0) * 100.0 / max(1, ptotal)
+                if ptotal >= min_attempts and prate < min_rate:
+                    disabled = self._config.setdefault("disabled_providers", [])
+                    if provider not in disabled:
+                        disabled.append(provider)
+                        self._save()
+                        self._append_log(
+                            f"自动禁用低成功率邮箱提供商: {provider} (成功率={prate:.0f}%, 尝试={ptotal}次)",
+                            "red",
+                        )
+
+    def is_domain_disabled(self, domain: str) -> bool:
+        """检查域名是否已被禁用。"""
+        domain = str(domain or "").strip().lower()
+        if not domain:
+            return False
+        return domain in (self._config.get("disabled_domains") or [])
+
+    def is_provider_disabled(self, provider: str) -> bool:
+        """检查提供商类型是否已被禁用。"""
+        provider = str(provider or "").strip().lower()
+        if not provider:
+            return False
+        return provider in (self._config.get("disabled_providers") or [])
+
+    def set_domain_disabled(self, domain: str, disabled: bool) -> dict:
+        """手动启用/禁用域名。"""
+        domain = str(domain or "").strip().lower()
+        if not domain:
+            return self.get()
+        with self._lock:
+            disabled_list = self._config.setdefault("disabled_domains", [])
+            if disabled and domain not in disabled_list:
+                disabled_list.append(domain)
+                self._append_log(f"手动禁用域名: {domain}", "yellow")
+            elif not disabled and domain in disabled_list:
+                disabled_list.remove(domain)
+                self._append_log(f"手动启用域名: {domain}", "yellow")
+            self._save()
+        return self.get()
+
+    def set_provider_disabled(self, provider: str, disabled: bool) -> dict:
+        """手动启用/禁用提供商类型。"""
+        provider = str(provider or "").strip().lower()
+        if not provider:
+            return self.get()
+        with self._lock:
+            disabled_list = self._config.setdefault("disabled_providers", [])
+            if disabled and provider not in disabled_list:
+                disabled_list.append(provider)
+                self._append_log(f"手动禁用邮箱提供商: {provider}", "yellow")
+            elif not disabled and provider in disabled_list:
+                disabled_list.remove(provider)
+                self._append_log(f"手动启用邮箱提供商: {provider}", "yellow")
+            self._save()
+        return self.get()
+
+    def reset_domain_stats(self) -> dict:
+        """清空域名和提供商统计数据。"""
+        with self._lock:
+            self._config["domain_stats"] = {}
+            self._config["provider_stats"] = {}
+            self._save()
+            self._append_log("已清空邮箱域名/提供商统计数据", "yellow")
         return self.get()
 
     def _append_log(self, text: str, color: str = "") -> None:

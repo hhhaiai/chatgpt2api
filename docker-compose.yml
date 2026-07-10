@@ -1,13 +1,20 @@
 services:
   app:
-    image: ghcr.io/basketikun/chatgpt2api:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
     container_name: chatgpt2api
     restart: unless-stopped
     ports:
       - "3000:80"
     volumes:
-      - ./data:/app/data
-      - ./config.json:/app/config.json
+      - /Users/sanbo/log/data/chatgpt2api/data:/app/data
+      - /Users/sanbo/log/data/chatgpt2api/config.json:/app/config.json
+      - ./api:/app/api
+      - ./services:/app/services
+      - ./utils:/app/utils
+      - ./main.py:/app/main.py
+      - ./web/out:/app/web_dist
     environment:
       # 存储后端配置 (可选值: json, sqlite, postgres, git)
        - STORAGE_BACKEND=json

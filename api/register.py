@@ -26,6 +26,18 @@ class OutlookPoolResetRequest(BaseModel):
     scope: str | None = None
 
 
+class DomainDisableRequest(BaseModel):
+    domain: str | None = None
+    provider: str | None = None
+    disabled: bool = True
+
+
+class AutoDisableConfigRequest(BaseModel):
+    enabled: bool | None = None
+    min_attempts: int | None = None
+    min_success_rate: float | None = None
+
+
 def create_router() -> APIRouter:
     router = APIRouter()
 
@@ -73,5 +85,54 @@ def create_router() -> APIRouter:
                 await asyncio.sleep(0.5)
 
         return StreamingResponse(stream(), media_type="text/event-stream")
+
+    # ── 域名/提供商统计与管理 ──────────────────────────
+
+    @router.get("/api/register/domain-stats")
+    async def get_domain_stats(authorization: str | None = Header(default=None)):
+        require_admin(authorization)
+        cfg = register_service.get()
+        return {
+            "domain_stats": cfg.get("domain_stats", {}),
+            "provider_stats": cfg.get("provider_stats", {}),
+            "disabled_domains": cfg.get("disabled_domains", []),
+            "disabled_providers": cfg.get("disabled_providers", []),
+            "auto_disable": cfg.get("auto_disable", {}),
+        }
+
+    @router.post("/api/register/domain/disable")
+    async def set_domain_disabled(
+        body: DomainDisableRequest,
+        authorization: str | None = Header(default=None),
+    ):
+        require_admin(authorization)
+        if body.domain:
+            return register_service.set_domain_disabled(body.domain, body.disabled)
+        if body.provider:
+            return register_service.set_provider_disabled(body.provider, body.disabled)
+        return {"error": "请提供 domain 或 provider"}
+
+    @router.post("/api/register/domain-stats/reset")
+    async def reset_domain_stats(authorization: str | None = Header(default=None)):
+        require_admin(authorization)
+        return register_service.reset_domain_stats()
+
+    @router.post("/api/register/auto-disable")
+    async def update_auto_disable_config(
+        body: AutoDisableConfigRequest,
+        authorization: str | None = Header(default=None),
+    ):
+        require_admin(authorization)
+        updates = {}
+        if body.enabled is not None:
+            updates["enabled"] = body.enabled
+        if body.min_attempts is not None:
+            updates["min_attempts"] = max(1, body.min_attempts)
+        if body.min_success_rate is not None:
+            updates["min_success_rate"] = max(0.0, min(100.0, body.min_success_rate))
+        if updates:
+            current = register_service.get().get("auto_disable", {})
+            register_service.update({"auto_disable": {**current, **updates}})
+        return register_service.get()
 
     return router

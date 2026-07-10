@@ -54,6 +54,12 @@ class FakeProxySettings:
             merged["Cookie"] = "; ".join(f"{key}={value}" for key, value in self.bundle.cookies.items())
         return merged
 
+    def get_profile(self, **kwargs):
+        class Profile:
+            clearance_enabled = True
+
+        return Profile()
+
     def refresh_clearance(self, target_url="", proxy="", force=False, upstream=True, **kwargs):
         self.refresh_calls.append({"target_url": target_url, "proxy": proxy, "force": force, "upstream": upstream})
         self.refreshed = self.bundle is not None
@@ -188,6 +194,134 @@ class RegisterProxyRuntimeTests(unittest.TestCase):
         message = str(ctx.exception)
         self.assertIn("status=403", message)
         self.assertIn("challenge body", message)
+
+    def test_register_navigates_create_account_page_after_otp_before_create_account(self):
+        calls = []
+
+        with patch.object(openai_register, "create_session", return_value=FakeSession()):
+            registrar = openai_register.PlatformRegistrar(proxy="")
+
+        registrar._platform_authorize = lambda email, index: calls.append("authorize")
+        registrar._authorize_continue = lambda email, index: calls.append("authorize_continue")
+        registrar._register_user = lambda email, password, index: calls.append("register_user")
+        registrar._send_otp = lambda index: calls.append("send_otp")
+        registrar._validate_otp = lambda code, index: calls.append("validate_otp")
+        registrar._navigate_create_account_page = lambda index: calls.append("navigate_create_account")
+        registrar._create_account = lambda name, birthdate, index: calls.append("create_account")
+        registrar._exchange_registered_tokens = lambda index: calls.append("exchange_tokens") or {
+            "access_token": "access",
+            "refresh_token": "refresh",
+            "id_token": "id",
+        }
+
+        with patch.object(
+            openai_register,
+            "create_mailbox",
+            return_value={"address": "user@example.com", "label": "fake"},
+        ), patch.object(openai_register, "wait_for_code", return_value="123456"), patch.object(
+            openai_register.mail_provider,
+            "mark_mailbox_result",
+        ):
+            result = registrar.register(1)
+
+        self.assertEqual(result["email"], "user@example.com")
+        self.assertEqual(
+            calls,
+            [
+                "authorize",
+                "authorize_continue",
+                "register_user",
+                "send_otp",
+                "validate_otp",
+                "navigate_create_account",
+                "create_account",
+                "exchange_tokens",
+            ],
+        )
+
+    def test_register_retries_new_mailbox_on_domain_risk_failure(self):
+        mailboxes = [
+            {"address": "bad@blocked.example", "label": "bad"},
+            {"address": "good@ok.example", "label": "good"},
+        ]
+        create_calls = []
+        register_calls = []
+
+        with patch.object(openai_register, "create_session", return_value=FakeSession()):
+            registrar = openai_register.PlatformRegistrar(proxy="")
+
+        registrar._platform_authorize = lambda email, index: None
+        registrar._authorize_continue = lambda email, index: None
+
+        def fake_register_user(email, password, index):
+            register_calls.append(email)
+            if email.startswith("bad@"):
+                raise RuntimeError(
+                    'user_register_http_400, detail={"error":{"code":"account_creation_failed"}}'
+                )
+
+        registrar._register_user = fake_register_user
+        registrar._send_otp = lambda index: None
+        registrar._validate_otp = lambda code, index: None
+        registrar._navigate_create_account_page = lambda index: None
+        registrar._create_account = lambda name, birthdate, index: None
+        registrar._exchange_registered_tokens = lambda index: {
+            "access_token": "access",
+            "refresh_token": "refresh",
+            "id_token": "id",
+        }
+
+        def fake_create_mailbox(register_proxy=""):
+            create_calls.append(register_proxy)
+            return mailboxes.pop(0)
+
+        with patch.object(openai_register, "create_mailbox", side_effect=fake_create_mailbox), patch.object(
+            openai_register,
+            "wait_for_code",
+            return_value="123456",
+        ), patch.object(openai_register.mail_provider, "mark_mailbox_result"), patch.object(
+            openai_register,
+            "_record_mailbox_registration_result",
+        ), patch.object(openai_register, "_domain_disabled", return_value=False):
+            result = registrar.register(1)
+
+        self.assertEqual(result["email"], "good@ok.example")
+        self.assertEqual(register_calls, ["bad@blocked.example", "good@ok.example"])
+        self.assertEqual(len(create_calls), 2)
+
+    def test_authorize_continue_uses_current_username_object_payload_without_state(self):
+        request_calls = []
+
+        def fake_request(session, method, url, retry_attempts=3, **kwargs):
+            request_calls.append({"method": method, "url": url, "json": kwargs.get("json")})
+            return FakeResponse(status_code=200, text='{"ok":true}'), ""
+
+        with patch.object(openai_register, "create_session", return_value=FakeSession()), patch.object(
+            openai_register,
+            "build_sentinel_token",
+            return_value="sentinel",
+        ), patch.object(openai_register, "request_with_local_retry", side_effect=fake_request):
+            registrar = openai_register.PlatformRegistrar(proxy="")
+            registrar._auth_state = "state-that-must-not-be-posted"
+            registrar._authorize_continue("user@example.com", 1)
+
+        self.assertEqual(request_calls[0]["method"], "post")
+        self.assertEqual(
+            request_calls[0]["json"],
+            {"username": {"kind": "email", "value": "user@example.com"}},
+        )
+        self.assertNotIn("state", request_calls[0]["json"])
+
+    def test_authorize_continue_skips_when_authorize_already_landed_on_password_page(self):
+        with patch.object(openai_register, "create_session", return_value=FakeSession()), patch.object(
+            openai_register,
+            "request_with_local_retry",
+        ) as request_mock:
+            registrar = openai_register.PlatformRegistrar(proxy="")
+            registrar._authorize_final_url = "https://auth.openai.com/create-account/password"
+            registrar._authorize_continue("user@example.com", 1)
+
+        request_mock.assert_not_called()
 
 
 if __name__ == "__main__":

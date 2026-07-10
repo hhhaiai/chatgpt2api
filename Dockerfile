@@ -30,11 +30,16 @@ WORKDIR /app
 # - git: Git 存储后端需要
 # - libpq-dev: PostgreSQL 客户端库
 # - gcc: 编译 psycopg2-binary 需要
+# - tini: PID 1 reaper，避免 headless browser 子进程变 zombie
+# - nodejs/chromium-headless-shell: OpenAI Sentinel 官方 SDK headless browser token 生成
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     libpq-dev \
     gcc \
     openssl \
+    tini \
+    nodejs \
+    chromium-headless-shell \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip install --no-cache-dir uv
@@ -53,4 +58,5 @@ COPY --from=web-build /app/web/out ./web_dist
 
 EXPOSE 80
 
+ENTRYPOINT ["tini", "--"]
 CMD ["uv", "run", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "80", "--access-log"]
